@@ -15,12 +15,32 @@ var night_overlay: ColorRect
 var video_player: VideoStreamPlayer
 var is_changing_scene = false
 
+var lobby_manager: MultiplayerLobbyManager
+var lobby_ui: CanvasLayer
+var game_started: bool = false
+
 func _ready():
-	# AUTOMATYCZNE WYKRYWANIE CONFIGU (SERWER VS KLIENT)
-	if DisplayServer.get_name() == "headless":
-		run_as_dedicated_server()
+	# Pobierz manager lobbyów
+	lobby_manager = get_tree().root.get_node_or_null("MultiplayerLobbyManager")
+	if not lobby_manager:
+		print("[GRYWORLD] Błąd: Manager lobbyów nie znaleziony!")
+		return
+	
+	# Jeśli multiplayer nie jest jeszcze ustawiony, utwórz UI lobbyu
+	if not multiplayer.has_multiplayer_peer():
+		print("[GRYWORLD] Brak multiplayer peer - mode offline")
+		return
+	
+	setup_ui()
+	
+	# Połącz sygnały lobbyu
+	if lobby_manager.is_hosting:
+		run_as_host()
 	else:
-		run_as_client()
+		run_as_client_lobby()
+	
+	# Pokaż UI lobbyu
+	show_lobby_ui()
 
 # =============================================================================
 # LOGIKA SERWERA DEDYKOWANEGO
@@ -61,31 +81,118 @@ func _on_player_disconnected(id: int):
 		car.queue_free()
 
 # =============================================================================
-# LOGIKA KLIENTA (GRACZA)
+# LOGIKA LOBBYU - HOST (SERWER)
 # =============================================================================
-func run_as_client():
-	print("\n=== [KLIENT] URUCHAMIANIE KLIENTA ===")
-	setup_ui()
+func run_as_host():
+	print("\n=== [LOBBY] HOST USTAWIONY ===")
+	
+	# Host musi być serverem
+	if not multiplayer.is_server():
+		print("[LOBBY] Błąd: Host musi być serverem!")
+		return
+	
+	multiplayer.peer_connected.connect(_on_lobby_player_connected)
+	multiplayer.peer_disconnected.connect(_on_lobby_player_disconnected)
+	
+	# Dodaj hosta do lobbyu
+	lobby_manager.add_player(multiplayer.get_unique_id())
+	
+	# Słuchaj sygnału startu lobbyu
+	lobby_manager.game_started.connect(_on_lobby_started_signal)
 	
 	if map_manager:
 		map_manager.night_mode = true
-
-	var peer = ENetMultiplayerPeer.new()
-	var target_ip = "83.168.89.116"
 	
-	print("[KLIENT] Łączenie z IP: ", target_ip, " na porcie 10567")
-	peer.create_client(target_ip, 10567) 
-	multiplayer.multiplayer_peer = peer
+	print("[LOBBY] Oczekiwanie na graczy... ID hosta: ", multiplayer.get_unique_id())
 
-	# Proste logi statusu połączenia u klienta
-	multiplayer.connected_to_server.connect(func(): 
-		print("[KLIENT] Połączono z serwerem!")
-		if coords_label: coords_label.text = "POŁĄCZONO PRAWIDŁOWO!"
-	)
-	multiplayer.connection_failed.connect(func(): 
-		print("[KLIENT] BŁĄD: Nie można nawiązać połączenia.")
-		if coords_label: coords_label.text = "BŁĄD POŁĄCZENIA"
-	)
+func run_as_client_lobby():
+	print("\n=== [LOBBY] KLIENT ===")
+	
+	# Czekaj na połączenie z serverem
+	multiplayer.connected_to_server.connect(_on_connected_to_server)
+	multiplayer.connection_failed.connect(_on_connection_failed)
+	
+	if map_manager:
+		map_manager.night_mode = true
+	
+	print("[LOBBY] Łączenie z lobbym...")
+
+func _on_connected_to_server():
+	print("[LOBBY] Połączono z serwerem!")
+	if coords_label:
+		coords_label.text = "POŁĄCZONO Z LOBBYM"
+	
+	# Poinformuj serwer że jesteś w lobbyu
+	lobby_manager.is_joined = true
+	_notify_server_player_joined.rpc_id(1, multiplayer.get_unique_id())
+
+func _on_connection_failed():
+	print("[LOBBY] BŁĄD: Nie można nawiązać połączenia z lobbym!")
+	if coords_label:
+		coords_label.text = "BŁĄD: Brak lobbyu na localhost:8910"
+	
+	# Powróć do wyboru po 3 sekundach
+	await get_tree().create_timer(3.0).timeout
+	lobby_manager.reset()
+	get_tree().change_scene_to_file("res://scenes/multiplayer_wybór.tscn")
+
+@rpc("any_peer", "reliable")
+func _notify_server_player_joined(player_id: int):
+	if not multiplayer.is_server():
+		return
+	print("[LOBBY] Gracz dołączył: ", player_id)
+	lobby_manager.add_player(player_id)
+	_spawn_player_lobby.rpc_id(player_id, player_id)
+
+@rpc("authority", "reliable")
+func _spawn_player_lobby(player_id: int):
+	print("[LOBBY] Spawnam gracza: ", player_id)
+	var police_scene = load("res://scenes/PoliceMultiplayer/police_multiplayer.tscn")
+	var car = police_scene.instantiate()
+	car.name = str(player_id)
+	add_child(car)
+	car.global_position = start_pos_px
+
+func _on_lobby_player_connected(id: int):
+	print("[LOBBY] Gracz podłączony: ", id)
+
+func _on_lobby_player_disconnected(id: int):
+	print("[LOBBY] Gracz odłączony: ", id)
+	lobby_manager.remove_player(id)
+	var car = get_node_or_null(str(id))
+	if car:
+		car.queue_free()
+
+func _on_lobby_started_signal():
+	print("[LOBBY] LOBBY ZOSTAŁO STARTOWANE!")
+	game_started = true
+	hide_lobby_ui()
+	
+	# Poinformuj wszystkich graczy aby startowali grę
+	_start_game_for_all.rpc()
+
+@rpc("authority", "call_local", "reliable")
+func _start_game_for_all():
+	print("[GAME] Gra została startowana dla wszystkich!")
+	game_started = true
+	if traffic_manager:
+		traffic_manager.setup_mode(true)
+
+func show_lobby_ui():
+	if not lobby_ui:
+		var lobby_ui_node = CanvasLayer.new()
+		var lobby_script = load("res://scripts/multiplayer_lobby_ui.gd")
+		if lobby_script:
+			lobby_ui_node.set_script(lobby_script)
+			add_child(lobby_ui_node)
+			lobby_ui = lobby_ui_node
+		else:
+			print("[ERROR] Nie można załadować skryptu multiplayer_lobby_ui.gd")
+
+func hide_lobby_ui():
+	if lobby_ui:
+		lobby_ui.queue_free()
+		lobby_ui = null
 
 # =============================================================================
 # GŁÓWNA PĘTLA PROCESU
@@ -98,6 +205,7 @@ func _process(_delta):
 
 func _process_server():
 	if is_changing_scene: return
+	if not game_started: return  # Czekaj na start lobbyu
 	
 	var boss = get_tree().get_first_node_in_group("uciekinier")
 	if is_instance_valid(boss):
@@ -119,6 +227,7 @@ func _process_server():
 
 func _process_client():
 	if is_changing_scene: return
+	if not game_started: return  # Czekaj na start lobbyu
 	
 	if not is_instance_valid(local_player):
 		var my_id = multiplayer.get_unique_id()

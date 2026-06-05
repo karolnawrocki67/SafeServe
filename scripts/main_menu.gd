@@ -21,7 +21,7 @@ func _on_button_pressed():
 	if is_loading:
 		return
 	is_loading = true
-	_uruchom_loading_screen("res://scenes/scena_1.tscn")
+	_uruchom_loading_screen("res://scenes/multiplayer_wybór.tscn")
 
 func _uruchom_loading_screen(scene_path: String):
 	# Tworzymy warstwę
